@@ -1,27 +1,41 @@
+# Local ERPNext + Awqaf development stack.
+# Start normally with: docker compose -f pwd.yml up -d
+
+x-frappe-image: &frappe_image
+  image: ${CUSTOM_IMAGE:-local/erpnext-awqaf}:${CUSTOM_TAG:-v16.15.0}
+
+x-frappe-service: &frappe_service
+  <<: *frappe_image
+  networks:
+    - frappe_network
+  restart: unless-stopped
+  volumes:
+    - sites:/home/frappe/frappe-bench/sites
+    - logs:/home/frappe/frappe-bench/logs
+    - ./custom_apps/awqaf:/home/frappe/frappe-bench/apps/awqaf
+
 services:
   backend:
-    image: frappe/erpnext:v16.15.0
-    networks:
-      - frappe_network
-    deploy:
-      restart_policy:
-        condition: on-failure
-    volumes:
-      - sites:/home/frappe/frappe-bench/sites
-      - logs:/home/frappe/frappe-bench/logs
+    <<: *frappe_service
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
     environment:
       DB_HOST: db
       DB_PORT: "3306"
-      MYSQL_ROOT_PASSWORD: admin
-      MARIADB_ROOT_PASSWORD: admin
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:-admin}
+      MARIADB_ROOT_PASSWORD: ${DB_PASSWORD:-admin}
 
   configurator:
-    image: frappe/erpnext:v16.15.0
-    networks:
-      - frappe_network
-    deploy:
-      restart_policy:
-        condition: none
+    <<: *frappe_service
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis-cache:
+        condition: service_started
+      redis-queue:
+        condition: service_started
     entrypoint:
       - bash
       - -c
@@ -40,20 +54,15 @@ services:
       REDIS_CACHE: redis-cache:6379
       REDIS_QUEUE: redis-queue:6379
       SOCKETIO_PORT: "9000"
-    volumes:
-      - sites:/home/frappe/frappe-bench/sites
-      - logs:/home/frappe/frappe-bench/logs
 
   create-site:
-    image: frappe/erpnext:v16.15.0
-    networks:
-      - frappe_network
-    deploy:
-      restart_policy:
-        condition: none
-    volumes:
-      - sites:/home/frappe/frappe-bench/sites
-      - logs:/home/frappe/frappe-bench/logs
+    <<: *frappe_service
+    profiles:
+      - create-site
+    restart: "no"
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
     entrypoint:
       - bash
       - -c
@@ -71,147 +80,120 @@ services:
           sleep 5;
           if (( `date +%s`-start > 120 )); then
             echo "could not find sites/common_site_config.json with required keys";
-            exit 1
-          fi
+            exit 1;
+          fi;
         done;
         echo "sites/common_site_config.json found";
-        bench new-site --mariadb-user-host-login-scope='%' --admin-password=admin --db-root-username=root --db-root-password=admin --install-app erpnext --set-default frontend;
+        bench new-site $$SITE_NAME --mariadb-user-host-login-scope='%' --admin-password=$$ADMIN_PASSWORD --db-root-username=root --db-root-password=$$DB_ROOT_PASSWORD --install-app erpnext --install-app awqaf;
+    environment:
+      SITE_NAME: ${SITE_NAME:-ahmed.localhost}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin}
+      DB_ROOT_PASSWORD: ${DB_PASSWORD:-admin}
 
   db:
     image: mariadb:11.8
     networks:
       - frappe_network
+    restart: unless-stopped
     healthcheck:
       test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
       start_period: 5s
       interval: 5s
       timeout: 5s
       retries: 5
-    deploy:
-      restart_policy:
-        condition: on-failure
     command:
       - --character-set-server=utf8mb4
       - --collation-server=utf8mb4_unicode_ci
       - --skip-character-set-client-handshake
     environment:
-      MYSQL_ROOT_PASSWORD: admin
-      MARIADB_ROOT_PASSWORD: admin
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:-admin}
+      MARIADB_ROOT_PASSWORD: ${DB_PASSWORD:-admin}
     volumes:
       - db-data:/var/lib/mysql
 
   frontend:
-    image: frappe/erpnext:v16.15.0
-    networks:
-      - frappe_network
+    <<: *frappe_service
     depends_on:
-      - websocket
-    deploy:
-      restart_policy:
-        condition: on-failure
+      backend:
+        condition: service_started
+      websocket:
+        condition: service_started
     command:
       - nginx-entrypoint.sh
     environment:
       BACKEND: backend:8000
-      FRAPPE_SITE_NAME_HEADER: frontend
+      FRAPPE_SITE_NAME_HEADER: ${FRAPPE_SITE_NAME_HEADER:-$$host}
       SOCKETIO: websocket:9000
-      UPSTREAM_REAL_IP_ADDRESS: 127.0.0.1
-      UPSTREAM_REAL_IP_HEADER: X-Forwarded-For
-      UPSTREAM_REAL_IP_RECURSIVE: "off"
-      PROXY_READ_TIMEOUT: 120
-      CLIENT_MAX_BODY_SIZE: 50m
-    volumes:
-      - sites:/home/frappe/frappe-bench/sites
-      - logs:/home/frappe/frappe-bench/logs
+      UPSTREAM_REAL_IP_ADDRESS: ${UPSTREAM_REAL_IP_ADDRESS:-127.0.0.1}
+      UPSTREAM_REAL_IP_HEADER: ${UPSTREAM_REAL_IP_HEADER:-X-Forwarded-For}
+      UPSTREAM_REAL_IP_RECURSIVE: ${UPSTREAM_REAL_IP_RECURSIVE:-off}
+      PROXY_READ_TIMEOUT: ${PROXY_READ_TIMEOUT:-120}
+      CLIENT_MAX_BODY_SIZE: ${CLIENT_MAX_BODY_SIZE:-50m}
     ports:
-      - "8080:8080"
+      - "${HTTP_PUBLISH_PORT:-8080}:8080"
 
   queue-long:
-    image: frappe/erpnext:v16.15.0
-    networks:
-      - frappe_network
-    deploy:
-      restart_policy:
-        condition: on-failure
+    <<: *frappe_service
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
     command:
       - bench
       - worker
       - --queue
       - long,default,short
-    volumes:
-      - sites:/home/frappe/frappe-bench/sites
-      - logs:/home/frappe/frappe-bench/logs
     environment:
       FRAPPE_REDIS_CACHE: redis://redis-cache:6379
       FRAPPE_REDIS_QUEUE: redis://redis-queue:6379
 
   queue-short:
-    image: frappe/erpnext:v16.15.0
-    networks:
-      - frappe_network
-    deploy:
-      restart_policy:
-        condition: on-failure
+    <<: *frappe_service
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
     command:
       - bench
       - worker
       - --queue
       - short,default
-    volumes:
-      - sites:/home/frappe/frappe-bench/sites
-      - logs:/home/frappe/frappe-bench/logs
     environment:
       FRAPPE_REDIS_CACHE: redis://redis-cache:6379
       FRAPPE_REDIS_QUEUE: redis://redis-queue:6379
 
   redis-queue:
-    image: redis:6.2-alpine
+    image: redis:8.6-alpine
     networks:
       - frappe_network
-    deploy:
-      restart_policy:
-        condition: on-failure
+    restart: unless-stopped
     volumes:
       - redis-queue-data:/data
 
   redis-cache:
-    image: redis:6.2-alpine
+    image: redis:8.6-alpine
     networks:
       - frappe_network
-    deploy:
-      restart_policy:
-        condition: on-failure
+    restart: unless-stopped
 
   scheduler:
-    image: frappe/erpnext:v16.15.0
-    networks:
-      - frappe_network
-    deploy:
-      restart_policy:
-        condition: on-failure
+    <<: *frappe_service
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
     command:
       - bench
       - schedule
-    volumes:
-      - sites:/home/frappe/frappe-bench/sites
-      - logs:/home/frappe/frappe-bench/logs
 
   websocket:
-    image: frappe/erpnext:v16.15.0
-    networks:
-      - frappe_network
-    deploy:
-      restart_policy:
-        condition: on-failure
+    <<: *frappe_service
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
     command:
       - node
       - /home/frappe/frappe-bench/apps/frappe/socketio.js
     environment:
       FRAPPE_REDIS_CACHE: redis://redis-cache:6379
       FRAPPE_REDIS_QUEUE: redis://redis-queue:6379
-    volumes:
-      - sites:/home/frappe/frappe-bench/sites
-      - logs:/home/frappe/frappe-bench/logs
 
 volumes:
   db-data:
@@ -222,3 +204,4 @@ volumes:
 networks:
   frappe_network:
     driver: bridge
+

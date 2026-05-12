@@ -1,0 +1,541 @@
+Backend, Frontend, and Custom App Integration in frappe_docker
+==============================================================
+
+1. General idea
+---------------
+
+In this project, the frontend and backend are not two separate apps like React + REST API.
+They are both part of the Frappe/ERPNext stack:
+
+- backend:
+  Runs the Frappe application server internally on port 8000.
+  This is where DocTypes, permissions, server logic, database access, APIs, and background logic live.
+
+- frontend:
+  Runs Frappe's nginx layer internally on port 8080.
+  It receives browser requests and forwards them to backend:8000.
+
+- websocket:
+  Runs the realtime/socket.io service internally on port 9000.
+
+So when you open the site in the browser, the request first reaches the frontend service.
+The frontend service passes the request to the backend service.
+The backend service reads the site data, installed apps, DocTypes, and database records, then returns the response.
+
+
+2. Important files in this setup
+--------------------------------
+
+The most important files are:
+
+- pwd.yml
+  The main Docker Compose file for the local ERPNext/Frappe stack.
+  It was changed to use a local custom image instead of using the official ERPNext image directly everywhere.
+
+- .env
+  Contains runtime variables such as the custom image name, image tag, database password, and published HTTP port.
+
+- images/custom/Containerfile.awqaf
+  Builds a custom Docker image based on frappe/erpnext:v16.15.0.
+  It copies the awqaf custom app into the bench and installs it with pip.
+
+- custom_apps/awqaf
+  The source code of the custom Frappe app.
+
+- scripts/build-awqaf.ps1
+  Builds the local custom Docker image.
+
+- scripts/up.ps1
+  Starts the stack.
+
+- scripts/down.ps1
+  Stops the stack without deleting database/site volumes.
+
+- scripts/status.ps1
+  Shows container status.
+
+- scripts/check-awqaf.ps1
+  Checks that the site responds and that the installed apps can be listed.
+
+
+3. What changed in pwd.yml?
+---------------------------
+
+The compose file defines a shared image block:
+
+  image: ${CUSTOM_IMAGE:-local/erpnext-awqaf}:${CUSTOM_TAG:-v16.15.0}
+
+This means the Frappe services use this image:
+
+  local/erpnext-awqaf:v16.15.0
+
+instead of directly using:
+
+  frappe/erpnext:v16.15.0
+
+There is also a shared service block for Frappe services. It includes:
+
+- network:
+  frappe_network
+
+- restart policy:
+  unless-stopped
+
+- shared volumes:
+  sites:/home/frappe/frappe-bench/sites
+  logs:/home/frappe/frappe-bench/logs
+  ./custom_apps/awqaf:/home/frappe/frappe-bench/apps/awqaf
+
+The most important line for development is:
+
+  ./custom_apps/awqaf:/home/frappe/frappe-bench/apps/awqaf
+
+This is a bind mount.
+It means the awqaf app folder on your computer is mounted inside the containers.
+
+Local path:
+
+  custom_apps/awqaf
+
+Container path:
+
+  /home/frappe/frappe-bench/apps/awqaf
+
+Any file change you make locally appears inside the containers through this mount.
+
+
+4. How frontend is connected to backend
+---------------------------------------
+
+The frontend service has these environment variables:
+
+  BACKEND: backend:8000
+  SOCKETIO: websocket:9000
+  FRAPPE_SITE_NAME_HEADER: ${FRAPPE_SITE_NAME_HEADER:-$$host}
+
+Meaning:
+
+- BACKEND=backend:8000
+  nginx inside the frontend container forwards normal HTTP requests to the backend service.
+  Docker Compose allows containers to reach each other by service name, so "backend" resolves to the backend container.
+
+- SOCKETIO=websocket:9000
+  realtime/socket.io traffic is forwarded to the websocket service.
+
+- FRAPPE_SITE_NAME_HEADER
+  Tells Frappe which site should handle the request.
+  The current default uses the browser host name.
+  For the current setup, the intended site is:
+
+  http://ahmed.localhost
+
+If you want to force all requests to one site, you can set FRAPPE_SITE_NAME_HEADER in .env.
+
+
+5. How the awqaf custom app was added
+-------------------------------------
+
+The custom image is defined in:
+
+  images/custom/Containerfile.awqaf
+
+The file does this:
+
+  FROM frappe/erpnext:v16.15.0
+  COPY custom_apps/awqaf /home/frappe/frappe-bench/apps/awqaf
+  RUN pip install -e /home/frappe/frappe-bench/apps/awqaf
+
+This means:
+
+1. Start from the official ERPNext image.
+2. Copy the awqaf app into the bench apps directory.
+3. Install awqaf as an editable Python package inside the bench environment.
+
+All Frappe services use the same custom image:
+
+- backend
+- frontend
+- queue-long
+- queue-short
+- scheduler
+- websocket
+- configurator
+- create-site
+
+This is important.
+The backend is not the only service that needs the app.
+
+For example:
+
+- scheduler may need hooks from the custom app.
+- workers may execute background jobs from the custom app.
+- frontend may need public assets.
+- backend needs DocTypes and Python controllers.
+
+
+6. How the app was installed on the site
+----------------------------------------
+
+The create-site service in pwd.yml runs a command similar to:
+
+  bench new-site ahmed.localhost \
+    --admin-password admin \
+    --db-root-password admin \
+    --install-app erpnext \
+    --install-app awqaf
+
+This creates a site named:
+
+  ahmed.localhost
+
+Then it installs:
+
+  erpnext
+  awqaf
+
+Important distinction:
+
+- App exists in apps directory:
+  The code is present in the bench.
+
+- App is installed on a site:
+  Frappe has registered that app in the site's database and created its DocTypes, tables, permissions, and metadata.
+
+Having the app code inside /apps is not enough.
+The app must also be installed on the site.
+
+To check installed apps:
+
+  docker compose -f pwd.yml exec backend bench --site ahmed.localhost list-apps
+
+
+7. Current DocTypes in awqaf
+----------------------------
+
+The awqaf app currently contains example DocTypes:
+
+- Driver_test
+  Fields include:
+  - first_name
+  - last_name
+  - phone_num
+  - license_num
+  - photo
+  - full_name
+
+- Vehicle_test
+  Fields include:
+  - make
+  - model
+  - year
+  - color
+  - license_plate
+
+They are stored under:
+
+  custom_apps/awqaf/awqaf/awqaf/doctype
+
+A Frappe DocType usually has:
+
+- JSON file:
+  Defines fields, permissions, naming rules, list view settings, and metadata.
+
+- Python file:
+  The server-side controller for the DocType.
+
+- JavaScript file, optional:
+  Client-side behavior for the DocType form inside Frappe Desk.
+
+
+8. Synchronization between local files and containers
+-----------------------------------------------------
+
+There are two kinds of synchronization to understand.
+
+
+8.1 Code file synchronization
+-----------------------------
+
+This line in pwd.yml mounts the local custom app into the containers:
+
+  ./custom_apps/awqaf:/home/frappe/frappe-bench/apps/awqaf
+
+So changes made locally in:
+
+  custom_apps/awqaf
+
+appear inside the containers at:
+
+  /home/frappe/frappe-bench/apps/awqaf
+
+However, seeing the changed file inside the container does not always mean Frappe has applied the change immediately.
+The next step depends on the type of change.
+
+
+8.2 Metadata and database synchronization
+-----------------------------------------
+
+Frappe stores DocTypes, customizations, and metadata in the database.
+The app files are the source code, but the site database must also be updated.
+
+Important synchronization commands:
+
+1. Apply DocType, fixtures, and patch changes to the database:
+
+  docker compose -f pwd.yml exec backend bench --site ahmed.localhost migrate
+
+Use this after:
+
+- changing DocType JSON files
+- adding a new DocType
+- changing fixtures
+- adding patches
+- installing or updating an app
+
+2. Clear cache:
+
+  docker compose -f pwd.yml exec backend bench --site ahmed.localhost clear-cache
+
+Use this when the UI still shows old metadata or old behavior.
+
+3. Build assets:
+
+  docker compose -f pwd.yml exec backend bench build --app awqaf
+
+Use this after changing JavaScript, CSS, or public assets that require a build.
+
+4. Restart services:
+
+  docker compose -f pwd.yml restart backend frontend websocket queue-short queue-long scheduler
+
+Use this after changing backend Python code, hooks, scheduler events, or anything that remains loaded in memory.
+
+5. Export fixtures/customizations:
+
+  docker compose -f pwd.yml exec backend bench --site ahmed.localhost export-fixtures
+
+Use this when you make changes from the Frappe UI and want those changes saved back into the app files.
+
+
+9. When do you need to rebuild the Docker image?
+------------------------------------------------
+
+During local development, you usually do not need to rebuild the image after every code change because the bind mount syncs custom_apps/awqaf into the containers.
+
+You should rebuild the image when:
+
+- setting up the app for the first time
+- changing dependencies in pyproject.toml
+- changing the ERPNext/Frappe version
+- preparing an image for deployment
+- testing that the image works without relying on your local bind mount
+
+Build command:
+
+  .\scripts\build-awqaf.ps1
+
+Direct Docker command:
+
+  docker build -f images/custom/Containerfile.awqaf --build-arg ERPNEXT_VERSION=v16.15.0 -t local/erpnext-awqaf:v16.15.0 .
+
+
+10. How to create another custom app using the same method
+----------------------------------------------------------
+
+Assume the new app name is:
+
+  my_app
+
+Steps:
+
+1. Enter the backend container:
+
+  docker compose -f pwd.yml exec backend bash
+
+2. Create the app inside the container:
+
+  bench new-app my_app
+
+3. Make sure the app source is available on your host machine.
+   For this setup, keep custom apps under:
+
+  custom_apps/my_app
+
+4. Add a bind mount for the new app in pwd.yml under the shared Frappe service volumes:
+
+  - ./custom_apps/my_app:/home/frappe/frappe-bench/apps/my_app
+
+5. Update the Dockerfile/Containerfile so the image includes the app:
+
+  COPY --chown=frappe:frappe custom_apps/my_app /home/frappe/frappe-bench/apps/my_app
+  RUN /home/frappe/frappe-bench/env/bin/pip install --no-cache-dir -e /home/frappe/frappe-bench/apps/my_app
+
+If the image contains multiple custom apps, add one COPY and one pip install line for each app.
+
+6. Build the image:
+
+  .\scripts\build-awqaf.ps1
+
+If you rename the image, update .env:
+
+  CUSTOM_IMAGE=local/erpnext-my-app
+  CUSTOM_TAG=v16.15.0
+
+7. Start the stack:
+
+  .\scripts\up.ps1
+
+8. Install the app on an existing site:
+
+  docker compose -f pwd.yml exec backend bench --site ahmed.localhost install-app my_app
+
+9. Run migration:
+
+  docker compose -f pwd.yml exec backend bench --site ahmed.localhost migrate
+
+10. Confirm the app is installed:
+
+  docker compose -f pwd.yml exec backend bench --site ahmed.localhost list-apps
+
+
+11. How to create a new DocType inside a custom app
+---------------------------------------------------
+
+The easiest way:
+
+1. Open Frappe Desk.
+2. Enable Developer Mode if it is not already enabled.
+3. Go to DocType and create a new DocType.
+4. Choose a Module that belongs to your custom app.
+5. Save.
+
+After saving, Frappe creates DocType files inside the app.
+Example:
+
+  custom_apps/my_app/my_app/my_app/doctype/customer_file/customer_file.json
+
+After creating or changing a DocType, run:
+
+  docker compose -f pwd.yml exec backend bench --site ahmed.localhost migrate
+
+If you made changes from the UI and want to export them into files:
+
+  docker compose -f pwd.yml exec backend bench --site ahmed.localhost export-fixtures
+
+
+12. Request flow from browser to database
+-----------------------------------------
+
+The request flow is:
+
+1. Browser opens:
+
+  http://ahmed.localhost
+
+2. The request reaches Docker through the published HTTP port from .env:
+
+  HTTP_PUBLISH_PORT=80
+
+3. The frontend service receives the request through nginx.
+
+4. nginx forwards the request to:
+
+  backend:8000
+
+5. The backend service identifies the site using the host name or FRAPPE_SITE_NAME_HEADER.
+
+6. Frappe checks which apps are installed on that site.
+
+7. If the request uses a DocType from awqaf, Frappe loads code and metadata from:
+
+  /home/frappe/frappe-bench/apps/awqaf
+
+8. Data is read from or written to MariaDB in the db service.
+
+9. The response goes back from backend to frontend, then to the browser.
+
+
+13. Daily development commands
+------------------------------
+
+Build the image when needed:
+
+  .\scripts\build-awqaf.ps1
+
+Start the stack:
+
+  .\scripts\up.ps1
+
+Stop without deleting data:
+
+  .\scripts\down.ps1
+
+Check container status:
+
+  .\scripts\status.ps1
+
+Check site and installed apps:
+
+  .\scripts\check-awqaf.ps1
+
+Run migration:
+
+  docker compose -f pwd.yml exec backend bench --site ahmed.localhost migrate
+
+Clear cache:
+
+  docker compose -f pwd.yml exec backend bench --site ahmed.localhost clear-cache
+
+Restart Frappe services:
+
+  docker compose -f pwd.yml restart backend frontend websocket queue-short queue-long scheduler
+
+
+14. Very important notes
+------------------------
+
+- Do not run docker compose down -v unless you intentionally want to delete the database and site data.
+  The -v option deletes Docker volumes such as db-data and sites.
+
+- Having the app inside the image or apps folder is not enough.
+  The app must be installed on the site with install-app or during new-site creation.
+
+- Python changes may require restarting services.
+
+- DocType JSON changes usually require migrate.
+
+- JavaScript or CSS changes may require bench build and clear-cache.
+
+- If you open the site with a host name that does not match the site name, Frappe may not route to the correct site.
+  Use ahmed.localhost or set FRAPPE_SITE_NAME_HEADER.
+
+- All Frappe services should use the same custom image or have access to the same custom app.
+  Do not make only backend know about the app, because workers, scheduler, websocket, and frontend may also need it.
+
+
+15. Summary
+-----------
+
+The integration works like this:
+
+- frontend is Frappe's nginx layer.
+- backend is the actual Frappe application server.
+- frontend forwards requests to backend through BACKEND=backend:8000.
+- realtime traffic is connected through SOCKETIO=websocket:9000.
+- the awqaf custom app lives in custom_apps/awqaf.
+- the local image local/erpnext-awqaf:v16.15.0 includes the app inside ERPNext.
+- the bind mount syncs your local app files into the containers during development.
+- install-app connects the app to a specific site database.
+- migrate synchronizes DocTypes, fixtures, patches, and metadata with the database.
+
+To create another custom app, repeat the same pattern:
+
+1. Create the app.
+2. Put it under custom_apps.
+3. Add it to the custom image.
+4. Add it as a bind mount in pwd.yml.
+5. Build the image.
+6. Start the stack.
+7. Install the app on the site.
+8. Run migrate.
+9. Use clear-cache, bench build, or restart depending on the type of change.

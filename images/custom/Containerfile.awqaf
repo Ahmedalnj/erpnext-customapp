@@ -1,0 +1,9 @@
+ARG ERPNEXT_VERSION=v16.15.0
+FROM frappe/erpnext:${ERPNEXT_VERSION}
+
+USER frappe
+WORKDIR /home/frappe/frappe-bench
+
+COPY --chown=frappe:frappe custom_apps/awqaf /home/frappe/frappe-bench/apps/awqaf
+
+RUN /home/frappe/frappe-bench/env/bin/pip install --no-cache-dir -e /home/frappe/frappe-bench/apps/awqaf
